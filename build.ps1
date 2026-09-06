@@ -139,7 +139,9 @@ $submoduleMarkers = @(
     "$repoPath/third_party/cxxopts/include/cxxopts.hpp",
     "$repoPath/third_party/thrust/thrust/version.h",
     "$repoPath/third_party/cutlass/include/cutlass/cutlass.h",
-    "$repoPath/third_party/spdlog/include/spdlog/spdlog.h"
+    "$repoPath/third_party/spdlog/include/spdlog/spdlog.h",
+    "$repoPath/third_party/ruy/CMakeLists.txt",
+    "$repoPath/third_party/ruy/third_party/cpuinfo/CMakeLists.txt"
 )
 if ($submoduleMarkers | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }) {
     Write-Step "Initializing Git submodules"
@@ -182,7 +184,8 @@ $cmakeArgs = @(
     "-DWITH_MKL=OFF",
     "-DWITH_DNNL=OFF",
     "-DWITH_OPENBLAS=OFF",
-    "-DWITH_RUY=OFF",
+    # CPU float32 and int8 GEMM must remain available in the CUDA wheel.
+    "-DWITH_RUY=ON",
     "-DOPENMP_RUNTIME=NONE",
     "-DENABLE_CPU_DISPATCH=OFF",
     "-DCUDA_ARCH_LIST=$CudaArch",

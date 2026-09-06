@@ -1,5 +1,7 @@
 # CTranslate2 Windows CUDA Wheel 构建
 
+生成的 wheel 同时启用 CUDA 和 Ruy CPU 后端，CPU 可使用 `float32` 或 `int8`。
+
 构建逻辑、环境检查、错误提示和 wheel 验证都在 [build.ps1](./build.ps1) 中。
 
 ## 环境要求
@@ -37,7 +39,7 @@ Set-ExecutionPolicy -Scope Process Bypass; .\build.ps1
 1. 自动定位 Visual Studio 2022，并把 x64 C++ 编译环境临时载入当前构建进程。
 2. 检查 CMake、CUDA、cuDNN、Git 和 Python。
 3. 仅在缺失时初始化 Git 子模块和 Python 构建环境。
-4. 配置 CMake，并复用已有缓存。
+4. 配置 CMake，启用 Ruy CPU 后端，并复用已有缓存。
 5. 增量编译 C++/CUDA；未更新的 `.obj` 不会重新编译。
 6. 安装 `ctranslate2.dll`、头文件和导入库。
 7. 增量构建 wheel。
@@ -54,5 +56,18 @@ python\dist\
 脚本不会删除 `build/` 或 `python/build/`。只有源文件、头文件或构建参数发生变化时，相关目标才会重新编译。它只删除旧的最终 `.whl`，避免把旧文件误认为本次构建结果。
 
 不需要打开 Developer PowerShell。脚本对 Visual Studio 环境的修改只作用于本次脚本进程，不会永久修改用户或系统 PATH。
+
+## CPU 运行报错：No SGEMM backend on CPU
+
+旧版脚本关闭了所有 CPU GEMM 后端，生成的 wheel 在 CPU 执行 float32 矩阵乘法时会报此错误。仅改用 `compute_type="float32"` 无法补上未编译的后端。
+
+使用更新后的 `build.ps1` 重新构建（无需删除缓存，脚本会将 `WITH_RUY` 改为 `ON`），然后在运行应用的 Python 环境中安装新 wheel：
+
+```powershell
+.\build.ps1
+python -m pip install --force-reinstall --no-deps <新生成的whl文件路径>
+```
+
+如果还使用 PyInstaller 等工具打包应用，需要安装新 wheel 后重新打包，并重启应用。旧 exe 或旧 DLL 不会随源码修改自动更新。
 
 脚本会把 `cudnn64_9.dll` 打进 wheel；其他 CUDA/cuDNN DLL 仍不打包，目标机器需要安装兼容的 CUDA/cuDNN。`nvcuda.dll` 由 NVIDIA 显卡驱动提供，也不会打包。
