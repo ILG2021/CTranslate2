@@ -3,8 +3,14 @@ param(
     [ValidateRange(1, 128)]
     [int]$Jobs = 8,
 
+    # "Common" is resolved per CUDA version below (CUDA 13 dropped compute capability < 7.5).
     [ValidateNotNullOrEmpty()]
-    [string]$CudaArch = "Common"
+    [string]$CudaArch = "Common",
+
+    # Python interpreter that determines the wheel tag (e.g. cp312).
+    # Full path to python.exe, or a version like "3.12" (resolved with the py launcher).
+    [ValidateNotNullOrEmpty()]
+    [string]$Python = "python.exe"
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,7 +106,17 @@ $repo = $repoPath.Replace('\', '/')
 $buildDir = "$repo/build"
 $pythonDir = "$repo/python"
 $installDir = "$pythonDir/ctranslate2"
-$venvPython = "$repo/.venv-build/Scripts/python.exe"
+if ($Python -match '^\d+\.\d+$') {
+    Require-Command "py.exe" "Install the Python launcher, or pass -Python with the full path to python.exe."
+    $Python = (& py.exe "-$Python" -c "import sys; print(sys.executable)" | Out-String).Trim()
+    Assert-NativeCommand "Locating Python via the py launcher"
+}
+Require-Command $Python "Install a supported 64-bit Python (3.9 or newer), or pass -Python."
+$pyTag = (& $Python -c "import sys; print('%d%d' % sys.version_info[:2])" | Out-String).Trim()
+Assert-NativeCommand "Python version detection"
+# One build venv per Python version, so wheels for several versions can coexist.
+$venvDir = "$repoPath/.venv-build-cp$pyTag"
+$venvPython = "$venvDir/Scripts/python.exe"
 
 Write-Step "Checking build environment"
 if (-not [Environment]::Is64BitOperatingSystem) {
@@ -109,9 +125,8 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 
 Import-VisualStudioEnvironment
 Require-Command "cmake.exe" "Install CMake and add it to PATH."
-Require-Command "nvcc.exe" "Install CUDA Toolkit 12.4 and add its bin directory to PATH."
+Require-Command "nvcc.exe" "Install CUDA Toolkit 12.x or 13.x and add its bin directory to PATH."
 Require-Command "git.exe" "Install Git and add it to PATH."
-Require-Command "python.exe" "Install a supported 64-bit Python (3.9 or newer)."
 
 if (-not $env:CUDA_PATH) {
     throw "CUDA_PATH is not set. Install the complete CUDA Toolkit and reopen Developer PowerShell."
@@ -121,17 +136,51 @@ $cudaPath = $env:CUDA_PATH
 $cuda = $cudaPath.Replace('\', '/')
 Require-File "$cudaPath/include/cuda.h" "The CUDA development headers are missing."
 Require-File "$cudaPath/lib/x64/cudart.lib" "The CUDA development libraries are missing."
+# Components a custom CUDA install may leave out; fail early instead of halfway through nvcc.
+$cudaComponents = [ordered]@{
+    "cuRAND (Libraries > cuRAND)" = @("include/curand_kernel.h")
+    "cuBLAS (Libraries > cuBLAS)" = @("include/cublas_v2.h")
+}
+foreach ($component in $cudaComponents.Keys) {
+    foreach ($rel in $cudaComponents[$component]) {
+        Require-File "$cudaPath/$rel" "CUDA component $component is not installed. Re-run the CUDA installer, choose Custom, and add it."
+    }
+}
 Require-File "$cudaPath/include/cudnn.h" "Install cuDNN 9.x headers into CUDA_PATH/include."
 Require-File "$cudaPath/lib/x64/cudnn.lib" "Install cuDNN 9.x libraries into CUDA_PATH/lib/x64."
-Require-File "$cudaPath/bin/cudnn64_9.dll" "Install the cuDNN 9.x runtime into CUDA_PATH/bin."
-$cudnnRuntime = "$cudaPath/bin/cudnn64_9.dll"
+# CUDA 13 on Windows keeps its runtime DLLs in bin\x64; CUDA 12 uses bin.
+$cudaBinDirs = @("$cudaPath\bin\x64", "$cudaPath\bin") |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+$cudnnRuntime = $cudaBinDirs | ForEach-Object { Join-Path $_ "cudnn64_9.dll" } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $cudnnRuntime) {
+    throw "cudnn64_9.dll was not found in CUDA_PATH/bin or CUDA_PATH/bin/x64. Install the cuDNN 9.x runtime that matches this CUDA major version."
+}
 
-if (($env:PATH -split ';') -notcontains "$cudaPath\bin") {
-    $env:PATH = "$cudaPath\bin;$env:PATH"
+foreach ($dir in $cudaBinDirs) {
+    if (($env:PATH -split ';') -notcontains $dir) {
+        $env:PATH = "$dir;$env:PATH"
+    }
+}
+
+$cudaVersionLine = Select-String -LiteralPath "$cudaPath/include/cuda.h" -Pattern '^#define CUDA_VERSION (\d+)' |
+    Select-Object -First 1
+if (-not $cudaVersionLine) {
+    throw "Could not read CUDA_VERSION from $cudaPath/include/cuda.h."
+}
+$cudaVersionNumber = [int]$cudaVersionLine.Matches[0].Groups[1].Value
+$cudaMajor = [math]::Floor($cudaVersionNumber / 1000)
+$cudaMinor = ($cudaVersionNumber % 1000) / 10
+if ($CudaArch -eq "Common" -and $cudaMajor -ge 13) {
+    # CMake's "Common" list still contains architectures that nvcc 13 rejects.
+    # 7.5 Turing, 8.0 A100, 8.6 RTX 30, 8.9 RTX 40, 9.0 H100, 12.0 RTX 50 (+PTX for newer GPUs).
+    $CudaArch = "7.5;8.0;8.6;8.9;9.0;12.0+PTX"
 }
 
 Write-Host "Repository : $repoPath"
-Write-Host "CUDA       : $cudaPath"
+Write-Host "CUDA       : $cudaPath (version $cudaMajor.$cudaMinor)"
+Write-Host "cuDNN      : $cudnnRuntime"
+Write-Host "Python     : $Python (cp$pyTag)"
 Write-Host "Architecture: $CudaArch"
 Write-Host "Parallelism : $Jobs"
 
@@ -154,19 +203,58 @@ else {
 
 if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
     Write-Step "Creating the Python build environment"
-    & python.exe -m venv "$repoPath/.venv-build"
+    & $Python -m venv $venvDir
     Assert-NativeCommand "Python virtual environment creation"
 }
 
-& $venvPython -c "import pybind11, setuptools, wheel; assert pybind11.__version__ == '2.11.1'" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Step "Installing Python build requirements"
-    & $venvPython -m pip install -r "$pythonDir/install_requirements.txt"
+# Windows PowerShell 5.1 turns any native stderr output into a terminating error
+# when $ErrorActionPreference is "Stop" (even with 2>$null). The probe below fails
+# by design on a fresh venv, and pip writes notices to stderr, so relax it here and
+# rely on $LASTEXITCODE instead.
+$savedErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $venvPython -c "import pybind11, setuptools, wheel; assert pybind11.__version__ == '2.11.1'" 2>$null
+    $buildRequirementsOk = ($LASTEXITCODE -eq 0)
+    if (-not $buildRequirementsOk) {
+        Write-Step "Installing Python build requirements"
+        & $venvPython -m pip install -r "$pythonDir/install_requirements.txt"
+    }
+}
+finally {
+    $ErrorActionPreference = $savedErrorAction
+}
+if (-not $buildRequirementsOk) {
     Assert-NativeCommand "Python requirement installation"
 }
 else {
     Write-Host "Python build requirements are already installed; skipping installation."
 }
+
+# FindCUDA's cuda_select_nvcc_arch_flags (select_compute_arch.cmake) in older CMake
+# only accepts single-digit major versions, so "12.0" fails with
+# "Unknown CUDA Architecture Name". Pass architectures >= 10.0 to nvcc directly.
+$cmakeArchList = @()
+$nvccFlags = @("-Xfatbin=-compress-all")
+foreach ($arch in ($CudaArch -split ';' | Where-Object { $_ })) {
+    if ($arch -match '^(\d{2,})\.(\d)(\+PTX)?$') {
+        $sm = "$($Matches[1])$($Matches[2])"
+        $nvccFlags += "-gencode=arch=compute_$sm,code=sm_$sm"
+        if ($Matches[3]) {
+            $nvccFlags += "-gencode=arch=compute_$sm,code=compute_$sm"
+        }
+    }
+    else {
+        $cmakeArchList += $arch
+    }
+}
+if (-not $cmakeArchList) {
+    throw "-CudaArch must contain at least one architecture below 10.0 (e.g. 8.6)."
+}
+$cmakeArchArg = $cmakeArchList -join ';'
+$nvccFlagsArg = $nvccFlags -join ';'
+Write-Host "CMake arch list: $cmakeArchArg"
+Write-Host "Extra NVCC flags: $nvccFlagsArg"
 
 Write-Step "Configuring CMake (the existing cache will be reused)"
 $cmakeArgs = @(
@@ -188,8 +276,8 @@ $cmakeArgs = @(
     "-DWITH_RUY=ON",
     "-DOPENMP_RUNTIME=NONE",
     "-DENABLE_CPU_DISPATCH=OFF",
-    "-DCUDA_ARCH_LIST=$CudaArch",
-    "-DCUDA_NVCC_FLAGS=-Xfatbin=-compress-all",
+    "-DCUDA_ARCH_LIST=$cmakeArchArg",
+    "-DCUDA_NVCC_FLAGS=$nvccFlagsArg",
     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
     "-DCUDA_TOOLKIT_ROOT_DIR=$cuda",
     "-DCMAKE_INSTALL_PREFIX=$installDir",
@@ -227,7 +315,7 @@ $env:CMAKE_BUILD_PARALLEL_LEVEL = [string]$Jobs
 
 $distDir = "$pythonDir/dist"
 if (Test-Path -LiteralPath $distDir) {
-    Get-ChildItem -LiteralPath $distDir -Filter "*.whl" -File | Remove-Item -Force
+    Get-ChildItem -LiteralPath $distDir -Filter "*-cp$pyTag-*.whl" -File | Remove-Item -Force
 }
 
 Push-Location $pythonDir
@@ -239,7 +327,7 @@ finally {
     Pop-Location
 }
 
-$wheel = Get-ChildItem -LiteralPath $distDir -Filter "*.whl" -File |
+$wheel = Get-ChildItem -LiteralPath $distDir -Filter "*-cp$pyTag-*.whl" -File |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 if (-not $wheel) {
@@ -274,13 +362,25 @@ $runtimeCheck = @"
 import ctypes
 import os
 
-cuda_bin = os.path.join(os.environ["CUDA_PATH"], "bin")
-handle = os.add_dll_directory(cuda_bin)
+handles = []
+for sub in (("bin", "x64"), ("bin",)):
+    cuda_bin = os.path.join(os.environ["CUDA_PATH"], *sub)
+    if os.path.isdir(cuda_bin):
+        handles.append(os.add_dll_directory(cuda_bin))
 ctypes.CDLL(r"$installDir/ctranslate2.dll")
 print("ctranslate2.dll and its direct dependencies loaded successfully")
 "@
-& $venvPython -c $runtimeCheck
-Assert-NativeCommand "Runtime DLL dependency check"
+# Run from a file: Windows PowerShell 5.1 strips embedded double quotes from
+# native-command arguments, which breaks multi-line "python -c" code.
+$runtimeCheckFile = Join-Path ([IO.Path]::GetTempPath()) "ct2_runtime_check_$PID.py"
+[IO.File]::WriteAllText($runtimeCheckFile, $runtimeCheck, (New-Object Text.UTF8Encoding($false)))
+try {
+    & $venvPython $runtimeCheckFile
+    Assert-NativeCommand "Runtime DLL dependency check"
+}
+finally {
+    Remove-Item -LiteralPath $runtimeCheckFile -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "`nBuild completed successfully." -ForegroundColor Green
 Write-Host "Wheel: $($wheel.FullName)"

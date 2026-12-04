@@ -10,3 +10,9 @@ python/dist/
 .cache
 docs/build/
 docs/python/
+
+# Local Windows wheel builds (build.ps1)
+/.venv-build*/
+python/ctranslate2/*.dll
+python/ctranslate2/include/
+python/ctranslate2/lib/

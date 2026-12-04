@@ -21,6 +21,8 @@ if sys.platform == "win32":
 
     for name, value in os.environ.items():
         if name == "CUDA_PATH" or name.startswith("CUDA_PATH_V"):
+            # CUDA 13 on Windows moved its runtime DLLs to bin\x64.
+            _dll_directories.append(os.path.join(value, "bin", "x64"))
             _dll_directories.append(os.path.join(value, "bin"))
 
     # Python 3.8+ no longer uses PATH for resolving extension-module
